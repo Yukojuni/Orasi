@@ -20,6 +20,9 @@ export default function RootLayout({
 }) {
   return (
     <html lang="fr">
+      <head>
+        <link rel="icon" href="/favico.jpeg" /> {/* <-- Favicon ajouté */}
+      </head>
       <body className={`${inter.className} bg-[#FFFFFF] text-[#4B4B4B]`}>
         <Providers>{children}</Providers>
       </body>
