@@ -1,6 +1,6 @@
 # Audit ORASI — site orasi.fr et dépôt `yukojuni/orasi`
 
-*Date : 6 décembre 2026 · Périmètre : dépôt GitHub complet (13 commits, historique inclus) ; production **non accessible** depuis l'environnement d'audit.*
+*Date : 6 décembre 2026 · Périmètre : dépôt GitHub complet (13 commits, historique inclus) et mesures de laboratoire sur orasi.fr en production.*
 
 ## 0. Comment lire ce document
 
@@ -10,7 +10,26 @@ Chaque constat porte une étiquette :
 - **SUPPOSÉ** : déduit du code, mais dépend d'un élément absent du dépôt (règles RLS Supabase, Edge Functions, réglages Vercel).
 - **À VÉRIFIER** : impossible à contrôler d'ici. La commande ou l'URL à utiliser est fournie.
 
-**Limite importante.** Le réseau de l'environnement d'audit bloque `orasi.fr` et `securityheaders.com` (DNS refusé par le proxy). Aucune mesure n'a donc été faite en production : ni Lighthouse, ni en-têtes HTTP, ni TLS, ni sonde `/.env`. Toutes ces vérifications sont listées en **§10** avec la commande exacte. Elles prennent environ 30 minutes depuis un ordinateur.
+**Mesures en production.** Faites le 6 déc. 2026 avec curl et Chromium (Playwright). Profil mobile : Moto G4, 4G simulée (150 ms, 1,6 Mbit/s), CPU ralenti ×4. Profil desktop : sans bridage. Ce sont des mesures de **laboratoire**, une seule passe : elles ne remplacent pas les données terrain CrUX (§10). Non faits : TLS (SSL Labs), test des règles RLS avec la clé publique (refusé dans l'environnement d'audit), axe et lecteur d'écran, scan ZAP. Les images de couverture hébergées sur des domaines tiers n'ont pas pu se charger, donc le LCP réel peut être **plus élevé** que mesuré.
+
+### Résultats mesurés en production
+
+| Page | Profil | TTFB | FCP | **LCP** | **CLS** | Poids transféré |
+|---|---|---|---|---|---|---|
+| `/` | mobile 4G | 417 ms | 0,9 s | **5,3 s** ❌ | **0,15** ❌ | 920 Ko (dont 549 Ko d'images) |
+| `/articles` | mobile 4G | 491 ms | 1,0 s | **10,7 s** ❌ | **0,11** ❌ | 1,05 Mo (dont **938 Ko de JSON**) |
+| `/` | desktop | 498 ms | 0,8 s | 2,1 s ✅ | 0,06 ✅ | — |
+| `/articles` | desktop | 368 ms | 0,6 s | 2,1 s ✅ | **0,46** ❌ | — |
+
+Cibles : LCP < 2,5 s, CLS < 0,1. L'INP n'a pas été mesuré (il faut des interactions réelles).
+
+Constats HTTP (CONSTATÉ, `curl -sI`) :
+- Hébergeur **Vercel**, région `iad1` (Washington, États-Unis).
+- HTML pré-rendu et servi depuis le cache (`x-vercel-cache: HIT`). Assets JS immuables, compressés en Brotli, environ 200 Ko en transfert (760 Ko décompressés). Source maps absentes (404) ✅.
+- `strict-transport-security: max-age=63072000` présent (valeur par défaut de Vercel) ✅. **Absents** : CSP, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, frame-ancestors. `access-control-allow-origin: *` sur le HTML.
+- `/.env`, `/.git/HEAD` → 404 ✅. **`/robots.txt`, `/sitemap.xml`, `/mentions-legales` → 404.** `/admin` → 200.
+- **`www.orasi.fr` sert la même page en 200 au lieu de rediriger** vers `orasi.fr` : contenu dupliqué.
+- HTML initial de `/` et `/articles` : on y lit « Chargement des articles... », « Aucun événement à venir ». **Aucun article dans le HTML** (SEO1 confirmé).
 
 Gravité : 🔴 Critique · 🟠 Élevée · 🟡 Moyenne · 🔵 Faible
 
@@ -21,7 +40,7 @@ Gravité : 🔴 Critique · 🟠 Élevée · 🟡 Moyenne · 🔵 Faible
 | Domaine | Note /10 | Ce qu'il faut retenir |
 |---|---|---|
 | Sécurité | **2** | Next.js 15.2.4 touché par une RCE critique (React2Shell). Back-office `/admin` sans aucun contrôle d'accès côté application. Sécurité des données entièrement confiée à des règles RLS absentes du dépôt. XSS possible dans les articles. |
-| Performance | **3** | Tout est rendu côté client (15 pages `"use client"`). Images non optimisées. Icônes PNG de 300 Ko affichées en 24 px. |
+| Performance | **3** | **Mesuré sur mobile 4G : LCP de 5,3 s (accueil) et 10,7 s (`/articles`).** `/articles` télécharge 938 Ko de JSON. Deux icônes PNG pèsent 484 Ko pour un affichage en 24 px. CLS de 0,46 sur `/articles` en desktop. |
 | Accessibilité | **4** | `lang="fr"` présent. En revanche : contrôles non focalisables, boutons-icônes sans nom, aucun lien d'évitement, titres mal hiérarchisés. |
 | UX | **5** | La navigation est claire. Mais la réinitialisation du mot de passe est cassée, l'adhésion passe par HelloAsso et il n'y a pas de page 404. |
 | SEO | **2** | Contenu absent du HTML initial. Un seul `<title>` pour tout le site. Ni sitemap, ni robots.txt, ni Open Graph. |
@@ -119,14 +138,19 @@ Confirmation d'e-mail activée. *Leaked password protection* activée. URL de re
 
 ## 4. Performance
 
-> Aucune mesure en production (§0). Les constats ci-dessous viennent du code. Leur effet sur LCP, INP et CLS doit être confirmé par Lighthouse (§10).
+> Les mesures de production sont en §0. Sur mobile, le LCP vaut 5,3 s sur l'accueil et 10,7 s sur la liste d'articles ; le CLS dépasse 0,1 partout sauf sur l'accueil desktop.
+
+### P0 🔴 `/articles` télécharge le texte intégral de tous les articles (938 Ko) — CONSTATÉ (code + prod)
+- **Preuve** : `app/articles/page.tsx:31-42` sélectionne `contenu` (JSON Draft.js complet) pour **tous** les articles, sans `.limit()`. Le texte ne sert qu'à fabriquer un extrait de 120 caractères. En production, la réponse `rest/v1/articles` pèse **937 627 octets**. L'accueil fait la même chose, en plus petit (96 Ko pour 8 articles).
+- **Impact** : LCP mobile de 10,7 s sur `/articles`, et forfait data des étudiants consommé. Le poids augmente à chaque article publié.
+- **Correction** (30 min) : ajouter une colonne `extrait text`, remplie à l'enregistrement dans l'admin. Sélectionner `id, titre, extrait, theme, date_publication, image_couverture, auteur`, avec une pagination `.range(0, 11)`. Gain attendu : 938 Ko → moins de 10 Ko.
 
 ### P1 🟠 Rendu 100 % client : le contenu arrive après le JS et après un aller-retour Supabase — CONSTATÉ
 Les 15 pages commencent par `"use client"` et chargent leurs données dans `useEffect`. Sur mobile 4G, la chaîne devient HTML vide → JS (React + Next + Radix + Draft.js) → requête Supabase → rendu. **Impact attendu (SUPPOSÉ)** : LCP > 3 s sur mobile, aucun contenu pour les robots (§SEO1).
 **Correction** : passer les pages publiques (`/`, `/articles`, `/articles/[id]`, `/events`, `/interviews`, `/about`) en Server Components avec `export const revalidate = 300` (ISR). Seuls `CommentSection`, `Header` (auth) et l'admin restent clients.
 
 ### P2 🟠 Images non optimisées — CONSTATÉ
-`images.unoptimized: true` (`next.config.mjs`). 10 balises `<img>` brutes, sans `width`/`height`, sans `loading="lazy"` (risque de CLS). `public/Instagram.png` pèse **310 Ko** et `email.png` **173 Ko** pour des icônes de 24 px (`Footer.tsx`, `about`). `Instagram.svg` pèse 142 Ko (bitmap embarqué). Les images de couverture sont des URL libres saisies par les admins, sans contrainte de taille.
+`images.unoptimized: true` (`next.config.mjs`). 10 balises `<img>` brutes, sans `width`/`height`, sans `loading="lazy"` (risque de CLS). `public/Instagram.png` pèse **310 Ko** (image de 2500×1806 px, CONSTATÉ en prod) et `email.png` **173 Ko** (1024×1024), affichés en **24×24 px** dans le footer de toutes les pages : **484 Ko sur les 549 Ko d'images de l'accueil**. Le logo de 500×281 px est affiché en 85×48. `Instagram.svg` pèse 142 Ko (bitmap embarqué). Les images de couverture sont des URL libres saisies par les admins, sans contrainte de taille.
 **Correction** : remplacer les icônes par `lucide-react` (`Instagram`, `Mail`, déjà installé) pour un gain d'environ 480 Ko. Utiliser `next/image` avec `width`/`height` et `sizes`, ou au minimum `loading="lazy" decoding="async" width height`. Stocker les couvertures dans Supabase Storage avec transformation d'image.
 
 ### P3 🟡 Bundle alourdi — CONSTATÉ / À VÉRIFIER
@@ -182,6 +206,7 @@ Heuristiques de Nielsen : *visibilité de l'état du système* (U2, U4) ; *prév
 | # | Grav. | Constat | Correction |
 |---|---|---|---|
 | SEO1 | 🔴 | Contenu (articles, événements) **absent du HTML** : rendu client uniquement (P1). | Server Components + ISR |
+| SEO1b | 🟡 | `www.orasi.fr` répond en 200 avec le même contenu au lieu de rediriger (CONSTATÉ). | Vercel → *Domains* : régler `www` sur « Redirect to orasi.fr » (308) |
 | SEO2 | 🟠 | Un seul `<title>` et une seule description pour tout le site. Aucun `generateMetadata` pour les articles. Ni Open Graph ni Twitter cards : les partages Instagram ou WhatsApp n'affichent pas d'aperçu. | `generateMetadata` par article et événement, `openGraph.images` = couverture |
 | SEO3 | 🟠 | Ni `sitemap.xml`, ni `robots.txt` dans le code. | `app/sitemap.ts`, `app/robots.ts` |
 | SEO4 | 🟡 | URLs d'article = UUID (`/articles/3f2a…`). | Ajouter une colonne `slug` |
@@ -266,6 +291,7 @@ Ce choix est à valider par le bureau selon un seul critère : **les commentaire
 ### P0 — cette semaine (≈ 1 jour)
 | Action | Réf. | Effort |
 |---|---|---|
+| Ne plus charger `contenu` dans les listes d'articles (938 Ko → < 10 Ko), remplacer les deux icônes PNG (484 Ko) | P0 P2 | 1 h |
 | Mettre à jour `next`, `react`, `react-dom` vers la dernière version corrigée. Redéployer. Faire tourner les secrets Vercel. | S1 | 1 h |
 | Supabase Security Advisor : RLS activée partout. Écriture et lecture de `users` réservées à l'admin via `public.users.role`. Vérifier les 3 Edge Functions et les 2 RPC (S5). | S2 S3 S5 | 3 h |
 | Garde de rôle sur `/admin`. Bouton admin basé sur `public.users.role`. | S2 | 30 min |
@@ -295,4 +321,4 @@ Décision « refonte statique ou non » (§9). Sinon : Server Components et ISR 
 | Liens cassés | `npx linkinator https://orasi.fr --recurse` | 404, redirections en chaîne |
 | Contenu à jour | Lecture manuelle de `/events` et `/about` | Événements passés en tête, bureau de l'an dernier |
 
-Pour que je puisse faire ces mesures moi-même, il faudrait autoriser `orasi.fr` dans la politique réseau de l'environnement Claude Code.
+Déjà faits le 6 déc. 2026 (voir §0) : en-têtes, fichiers exposés, contenu sans JS, poids des pages, LCP et CLS de laboratoire. Ils restent à refaire avec PageSpeed Insights pour obtenir les données terrain.
